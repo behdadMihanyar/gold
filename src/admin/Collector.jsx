@@ -31,7 +31,8 @@ function describe(state, down) {
     return ["err", "کالکتور از حساب هنزایی خارج است. شماره و رمز حساب را در پایین ذخیره کنید تا خودش وارد شود."];
   }
   if (auto.state === "error") {
-    return ["warn", `ورود انجام نشد (احتمالاً مشکل شبکه). کالکتور خودش دوباره تلاش می‌کند${auto.nextTryAt ? `، حدود ساعت ${clockTime(auto.nextTryAt)}` : ""}.`];
+    const why = auto.message ? ` (${auto.message})` : "";
+    return ["warn", `آخرین تلاش برای ورود خودکار انجام نشد${why}. کالکتور خودش دوباره تلاش می‌کند${auto.nextTryAt ? `، حدود ساعت ${clockTime(auto.nextTryAt)}` : ""}.`];
   }
   return ["warn", "اتصال زنده به هنزایی برقرار نیست؛ کالکتور خودکار در حال برقراری دوباره است. تا آن موقع قیمتی به مشتریان نشان داده نمی‌شود."];
 }

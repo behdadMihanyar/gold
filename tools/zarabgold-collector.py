@@ -96,14 +96,59 @@ VIEW_JS = """() => ({
 })"""
 
 
-# Messages Hanzaei shows next to the login form after a failed attempt.
+# Messages Hanzaei shows after a failed attempt: next to the form or in a popup.
+# The "install the app?" prompt is not an error and is skipped.
 LOGIN_ERRORS_JS = """() => Array.from(document.querySelectorAll(
-    '.invalid-feedback, .alert, .alert-danger, .text-danger, .help-block, .error, [role="alert"], .toast-message'))
-  .filter(e => e.offsetParent !== null)
+    '.invalid-feedback, .alert, .alert-danger, .text-danger, .help-block, .error, [role="alert"], .toast-message,' +
+    '.swal2-title, .swal2-html-container, .swal-title, .swal-text, .sweet-alert h2, .sweet-alert p'))
+  .filter(e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden')
   .map(e => e.textContent.replace(/\\s+/g, ' ').trim())
-  .filter(t => t && t.length < 300)
+  .filter(t => t && t.length < 300 && !/نصب|install/i.test(t))
   .slice(0, 3)
   .join(' — ')"""
+
+# Hanzaei opens popups over the login page (e.g. "مایل به نصب نرم افزار هستید؟" — install
+# the app?) that block clicks on the form. Close every visible one with its "no/close"
+# button, or Escape when it has none. Returns how many were open.
+DISMISS_POPUPS_JS = """() => {
+  const NO = /^(خیر|نه|بستن|انصراف|لغو|بعدا|بعداً|فعلا نه|no|cancel|close|not now|later)$/i;
+  const shown = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden'
+                     && getComputedStyle(e).display !== 'none';
+  const boxes = Array.from(document.querySelectorAll(
+    '.swal2-container, .swal-overlay--show-modal, .sweet-alert, .modal.show, .modal.in, [role="dialog"], [aria-modal="true"]'))
+    .filter(shown);
+  let open = 0;
+  for (const box of boxes) {
+    open++;
+    const btn = Array.from(box.querySelectorAll('button, a, .swal-button, [role="button"]'))
+      .filter(shown).find(b => NO.test(b.textContent.replace(/\\s+/g, ' ').trim()))
+      || box.querySelector('.swal2-cancel, .swal2-deny, .swal2-close, .swal-button--cancel, [data-dismiss="modal"], [data-bs-dismiss="modal"], .btn-close, .close');
+    if (btn) btn.click();
+    else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  }
+  return open;
+}"""
+
+# Submit the login form from inside the page, so nothing laid over it can block it.
+SUBMIT_LOGIN_JS = """() => {
+  const pass = document.querySelector('form input[name="password"]');
+  if (!pass) return false;
+  const form = pass.form;
+  const btn = form.querySelector('button[type="submit"], #submit, input[type="submit"]');
+  if (btn) btn.click();
+  else if (form.requestSubmit) form.requestSubmit();
+  else form.submit();
+  return true;
+}"""
+
+
+async def dismiss_popups(page):
+    try:
+        if await page.evaluate(DISMISS_POPUPS_JS):
+            await page.wait_for_timeout(700)  # let the close animation finish
+            await page.evaluate(DISMISS_POPUPS_JS)  # a second one may follow
+    except Exception:
+        pass
 
 
 def latin_digits(text):
@@ -179,27 +224,28 @@ async def sign_in(page, account):
                 return "error", None
             await page.goto(SOURCE, wait_until="domcontentloaded", timeout=60000)
             return "ok", None
-    await page.fill('form input[name="username"]', account["username"])
-    await page.fill('form input[name="password"]', account["password"])
+    await page.wait_for_timeout(1500)  # popups open shortly after the page loads
+    await dismiss_popups(page)
+    await page.fill('form input[name="username"]', account["username"], timeout=15000)
+    await page.fill('form input[name="password"]', account["password"], timeout=15000)
     # "Remember me" keeps the session for weeks, so sign-ins stay rare.
     await page.evaluate("""() => { const r = document.querySelector('form input[name="remember"]');
                                    if (r && !r.checked) r.click(); }""")
-    submit = await page.query_selector('form button[type="submit"], form #submit')
+    await dismiss_popups(page)
     try:
         async with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
-            if submit:
-                await submit.click()
-            else:
-                await page.press('form input[name="password"]', "Enter")
+            await page.evaluate(SUBMIT_LOGIN_JS)
     except Exception:
         pass  # no navigation: probably the form showed an error in place
-    await page.wait_for_timeout(1500)
+    await page.wait_for_timeout(2000)
     if await page.query_selector('form input[name="password"]'):
         message = (await page.evaluate(LOGIN_ERRORS_JS)) or None
         # Never echo anything that could contain what was typed.
         if message and account["password"] in message:
             message = None
-        return ("rejected" if message else "error"), message
+        if message:
+            return "rejected", message
+        return "error", "فرم ورود ارسال شد ولی هنزایی پاسخی نداد"
     if not await page.query_selector('[id^="product-card-"]'):
         await page.goto(SOURCE, wait_until="domcontentloaded", timeout=60000)
     return "ok", None
@@ -449,6 +495,10 @@ async def main():
         # A persistent profile starts with a tab already open, so listen on that one too —
         # context.on("page") only fires for tabs opened later.
         context.on("page", lambda pg: pg.on("websocket", attach))
+        # Hanzaei answers Chrome's "this site can be installed" event with a popup that
+        # covers the login form. Swallow the event before the site's own handler sees it.
+        await context.add_init_script(
+            "window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); e.stopImmediatePropagation(); }, true);")
         for existing in context.pages:
             existing.on("websocket", attach)
         page = context.pages[0] if context.pages else await context.new_page()
@@ -514,7 +564,7 @@ async def main():
                 try:
                     result, message = await sign_in(page, creds)
                 except Exception as error:
-                    result, message = "error", None
+                    result, message = "error", "خطای فنی: %s" % type(error).__name__
                     print("Automatic sign-in failed:", type(error).__name__, flush=True)
                 if result == "ok":
                     login.update(state="ok", message=None, failures=0, retryAt=0.0,
